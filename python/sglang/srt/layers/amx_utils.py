@@ -1,6 +1,7 @@
 import logging
 
 import torch
+import transformers
 
 from sglang.srt.utils import cpu_has_amx_support
 
@@ -14,6 +15,7 @@ class CPUQuantMethod(IntEnum):
     INT8_W8A8 = 1
     FP8_W8A16 = 2
     INT4_W4A8 = 3
+    MXFP4 = 4
 
 
 class CPUQuantAlgo(IntEnum):
@@ -21,17 +23,64 @@ class CPUQuantAlgo(IntEnum):
     GPTQ = 1
 
 
-def amx_process_weight_after_loading(weight, is_conv=False):
+def fast_preprocess_cpu(
+    self,
+    images: list["torch.Tensor"],
+    do_resize: bool,
+    size,
+    interpolation,
+    do_rescale: bool,
+    rescale_factor: float,
+    do_normalize: bool,
+    image_mean,
+    image_std,
+    patch_size: int,
+    temporal_patch_size: int,
+    merge_size: int,
+    disable_grouping,
+    return_tensors,
+    **kwargs,
+):
+    pixel_values, image_grid_thw = torch.ops.sgl_kernel.image_preprocess_cpu(
+        images,
+        True,
+        do_resize,
+        size["shortest_edge"],
+        size["longest_edge"],
+        "bicubic",
+        do_rescale,
+        rescale_factor,
+        do_normalize,
+        image_mean,
+        image_std,
+        patch_size,
+        temporal_patch_size,
+        merge_size,
+        True,
+        torch.bfloat16,
+    )
+    return transformers.image_processing_base.BatchFeature(
+        data={"pixel_values": pixel_values, "image_grid_thw": image_grid_thw},
+        tensor_type=return_tensors,
+    )
+
+
+def amx_process_weight_after_loading(weight, is_conv=False, is_conv1d=False):
     if weight.device != torch.device("cpu"):
         return weight
     if not cpu_has_amx_support():
         return weight
     if is_conv:
-        return torch.ops.sgl_kernel.causal_conv1d_weight_pack(
-            weight.view(-1, weight.size(-1))
-        )
-    else:
-        return torch.ops.sgl_kernel.convert_weight_packed(weight)
+        if weight.dim() == 5:
+            return torch.ops.sgl_kernel.conv3d_embed_weight_pack(weight)
+        elif is_conv1d:
+            return torch.ops.sgl_kernel.conv1d_weight_pack(weight)
+        elif weight.dim() == 3 and weight.size(1) == 1:
+            return torch.ops.sgl_kernel.causal_conv1d_weight_pack(
+                weight.view(-1, weight.size(-1))
+            )
+        return torch.ops.sgl_kernel.conv1d_weight_pack(weight)
+    return torch.ops.sgl_kernel.convert_weight_packed(weight)
 
 
 # TODO: currently gemm kernel has the below requirements:
@@ -52,13 +101,14 @@ def dtype_is_supported(weight):
     return weight.dtype in [
         torch.float16,
         torch.bfloat16,
+        torch.uint8,
         torch.int8,
         torch.float8_e4m3fn,
     ]
 
 
 def is_dim_conv_weight(weight):
-    return weight.dim() == 3 and weight.size(1) == 1
+    return (weight.dim() == 3 and weight.size(1) == 1) or weight.dim() == 5
 
 
 def _init_amx_conv_state(conv_state):
@@ -79,7 +129,13 @@ def _init_amx_conv_state(conv_state):
 
 
 def _amx_process_weight_after_loading(
-    module, weight_names, transpose_dims=None, qweight_packed_method=None
+    module,
+    weight_names,
+    transpose_dims=None,
+    qweight_packed_method=None,
+    *,
+    is_symmetric=False,
+    is_conv1d=False,
 ) -> None:
     # Pack weight for get better performance on CPU
     devices = {getattr(module, weight_name).device for weight_name in weight_names}
@@ -87,21 +143,33 @@ def _amx_process_weight_after_loading(
     device = devices.pop()
 
     if transpose_dims:
-        assert len(weight_names) == len(
-            transpose_dims
-        ), "len(weight_names) should be equal to len(transpose_dims)"
+        assert len(weight_names) == len(transpose_dims), (
+            "len(weight_names) should be equal to len(transpose_dims)"
+        )
 
     module.use_intel_amx_backend = (
         device == torch.device("cpu") and cpu_has_amx_support()
     )
 
+    is_conv_weight = False
     if qweight_packed_method is None:
         for i, weight_name in enumerate(weight_names):
             weight_tensor = getattr(module, weight_name)
 
             if transpose_dims and transpose_dims[i]:
                 weight_tensor = weight_tensor.transpose(*transpose_dims[i])
-            is_conv_weight = is_dim_conv_weight(weight_tensor)
+            if is_conv1d and weight_tensor.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                module.use_intel_amx_backend = False
+                return
+            is_causal_conv_weight = (
+                not is_conv1d
+                and weight_tensor.dim() == 3
+                and weight_tensor.size(1) == 1
+            )
+            is_conv_weight = is_dim_conv_weight(weight_tensor) or is_conv1d
             # We don't pack weight or use intel amx backend if any weight of this module has unsupported dim.
             if (
                 (not dim_is_supported(weight_tensor))
@@ -115,12 +183,14 @@ def _amx_process_weight_after_loading(
                 return
 
             packed_weight = torch.nn.Parameter(
-                amx_process_weight_after_loading(weight_tensor, is_conv_weight),
+                amx_process_weight_after_loading(
+                    weight_tensor, is_conv=is_conv_weight, is_conv1d=is_conv1d
+                ),
                 requires_grad=False,
             )
             packed_weight.__dict__ = weight_tensor.__dict__
             setattr(module, weight_name, packed_weight)
-            if is_conv_weight:
+            if is_causal_conv_weight:
                 # need to use inplace copy for conv weight amx packing,
                 # as its usage in radix_linear_attention will use the original conv weight.
                 weight_tensor = weight_tensor.view(-1, weight_tensor.size(-1))
@@ -135,6 +205,7 @@ def _amx_process_weight_after_loading(
             qzeros_tensor,
             scales_tensor,
             CPUQuantAlgo.AWQ if qweight_packed_method == "awq" else CPUQuantAlgo.GPTQ,
+            is_symmetric,
         )
         packed_qweight = torch.nn.Parameter(
             qweight.detach(),
@@ -159,15 +230,24 @@ def _amx_process_weight_after_loading(
         and hasattr(module, "bias")
         and module.bias is not None
     ):
-        module.bias = torch.nn.Parameter(module.bias.data.float(), requires_grad=False)
+        if is_conv1d or (is_conv_weight and module.weight.data.size(1) != 1):
+            module.bias = torch.nn.Parameter(module.bias.data, requires_grad=False)
+        else:
+            module.bias = torch.nn.Parameter(
+                module.bias.data.float(), requires_grad=False
+            )
 
 
 class PackWeightMethod:
-    def __init__(self, weight_names, transpose_dims=None):
+    def __init__(self, weight_names, transpose_dims=None, is_conv1d=False):
         self.weight_names = weight_names
         self.transpose_dims = transpose_dims
+        self.is_conv1d = is_conv1d
 
     def process_weights_after_loading(self, module) -> None:
         _amx_process_weight_after_loading(
-            module, self.weight_names, self.transpose_dims
+            module,
+            self.weight_names,
+            self.transpose_dims,
+            is_conv1d=self.is_conv1d,
         )

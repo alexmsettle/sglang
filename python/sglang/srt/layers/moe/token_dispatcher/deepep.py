@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import inspect
 import logging
+import os
+import socket
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
 
-from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
@@ -22,43 +25,79 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import (
     DeepEPMode,
+    DispatcherOutputDtype,
     get_deepep_config,
-    get_moe_runner_backend,
+    get_deepep_output_dtype,
     is_tbo_enabled,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
-    get_bool_env_var,
+    get_cuda_version,
     is_blackwell,
+    is_flashinfer_available,
     is_hip,
     is_npu,
+    is_sail,
     load_json_config,
 )
 
 _is_npu = is_npu()
+_use_zbal = _is_npu and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
 
+_deepep_import_error: Optional[BaseException] = None
 try:
-    from deep_ep import Buffer, Config
+    if _use_zbal:
+        from zbal.zbal.deepep_adaptor import Config
+        from zbal.zbal_buffer import Buffer
+    else:
+        from deep_ep import Buffer, Config
 
     if not _is_npu:
-        from sglang.srt.layers.quantization.fp8_kernel import (
+        from sglang.kernels.ops.quantization.fp8_kernel import (
             sglang_per_token_group_quant_fp8,
         )
 
     use_deepep = True
-except ImportError:
+except Exception as exc:
+    # deep_ep's import-time host checks raise more than ImportError; defer any
+    # failure to the first DeepEP use so other models still start.
     use_deepep = False
+    _deepep_import_error = exc
 
 from enum import Enum, IntEnum, auto
 
 import torch
 import torch.distributed as dist
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+from sglang.srt.runtime_context import get_resources
+
+_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
 
 logger = logging.getLogger(__name__)
+
+_NVSHMEM_QP_DEPTH_DEFAULT = 1024
+
+
+def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
+    min_qp_depth = 2 * (num_max_dispatch_tokens_per_rank + 1)
+    current_qp_depth = int(
+        os.environ.get("NVSHMEM_QP_DEPTH", _NVSHMEM_QP_DEPTH_DEFAULT)
+    )
+    os.environ["NVSHMEM_QP_DEPTH"] = str(
+        max(current_qp_depth, _NVSHMEM_QP_DEPTH_DEFAULT, min_qp_depth)
+    )
+
+
+def _is_mnnvl_fabric_supported() -> bool:
+    if not is_flashinfer_available():
+        return False
+
+    from flashinfer.comm.mnnvl import is_mnnvl_fabric_supported
+
+    return is_mnnvl_fabric_supported(torch.cuda.current_device())
 
 
 def _deepep_precompile_tp_barrier() -> None:
@@ -67,7 +106,7 @@ def _deepep_precompile_tp_barrier() -> None:
     # To avoid this, we use torch.distributed's barrier during the compile stage.
     # We apply this barrier only in the compile stage to prevent extra all-reduce overhead at runtime.
     if envs.SGLANG_IN_DEEPGEMM_PRECOMPILE_STAGE.get():
-        get_tp_group().barrier()
+        get_parallel().tp_group.barrier()
 
 
 class DeepEPPDispatchHooks(DispatcherBaseHooks):
@@ -143,11 +182,45 @@ class DeepEPDispatchMode(IntEnum):
 
 
 class DeepEPBuffer:
-    _buffer = None
-    _dispatch_mode: Optional[DeepEPDispatchMode] = None
-    _hidden_size: Optional[int] = None
-    _num_max_dispatch_tokens_per_rank: Optional[int] = None
-    _num_experts: Optional[int] = None
+    """Managing facade for the process-wide DeepEP comm buffer; the state
+    itself lives on ``ctx.resources`` (one entry per process)."""
+
+    @classmethod
+    def _state(cls):
+        from types import SimpleNamespace
+
+        buffers = get_resources().buffers
+        state = buffers.get("deepep_ep_state")
+        if state is None:
+            state = SimpleNamespace(
+                buffer=None,
+                dispatch_mode=None,
+                hidden_size=None,
+                num_max_dispatch_tokens_per_rank=None,
+                num_experts=None,
+            )
+            buffers["deepep_ep_state"] = state
+        return state
+
+    @classmethod
+    def mnnvl_fabric_supported(cls) -> bool:
+        """Whether this platform can put the comm buffer on MNNVL fabric."""
+        return _is_mnnvl_fabric_supported()
+
+    @classmethod
+    def buffer_accepts_use_fabric(cls) -> bool:
+        """Whether the DeepEP build takes the ``use_fabric`` constructor kwarg."""
+        # The DeepEP build we ship is keyed on the CUDA major version:
+        #   cu13x -> hybrid-ep, which gates fabric behind a use_fabric kwarg, so we
+        #            pass it when the device advertises fabric support.
+        #   cu12x -> fzyzcjy/DeepEP, which has no use_fabric kwarg but already
+        #            auto-enables fabric in C++ when supported, so we skip it:
+        #            https://github.com/fzyzcjy/DeepEP/blob/814e508537c6ffc775d59f6f1b9ba43f3a65968c/csrc/deep_ep.cpp#L52
+        return get_cuda_version()[0] != 12
+
+    @classmethod
+    def _configure_buffer(cls, buffer) -> None:
+        """Platform hook, run once on the freshly created buffer."""
 
     @classmethod
     def get_deepep_buffer(
@@ -159,12 +232,18 @@ class DeepEPBuffer:
         num_max_dispatch_tokens_per_rank: int = -1,
         num_experts: int = -1,
     ):
-        if cls._buffer is not None:
-            return cls._buffer
+        state = cls._state()
+        if state.buffer is not None:
+            return state.buffer
 
-        cls._hidden_size = hidden_size
-        cls._num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
-        cls._num_experts = num_experts
+        state.hidden_size = hidden_size
+        state.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
+        state.num_experts = num_experts
+
+        # Collective: every rank reaches this together, unlike the config constructor.
+        DeepEPConfig.get_instance().resolve_topology(
+            group, enable_normal=deepep_mode.enable_normal()
+        )
 
         num_nvl_bytes, num_rdma_bytes = 0, 0
         if deepep_mode.enable_normal():
@@ -186,6 +265,8 @@ class DeepEPBuffer:
         if deepep_mode.enable_low_latency():
             assert num_max_dispatch_tokens_per_rank != -1
             assert num_experts != -1 and num_experts % group.size() == 0
+            if not _is_npu:
+                _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank)
             num_rdma_bytes = max(
                 Buffer.get_low_latency_rdma_size_hint(
                     num_max_dispatch_tokens_per_rank,
@@ -227,36 +308,44 @@ class DeepEPBuffer:
                     f"Consider using --deepep-config to change the behavior."
                 )
 
-        cls._buffer = Buffer(
-            group,
-            num_nvl_bytes,
-            num_rdma_bytes,
+        use_mnnvl_fabric = cls.mnnvl_fabric_supported()
+        buffer_kwargs = dict(
             low_latency_mode=deepep_mode.enable_low_latency(),
             num_qps_per_rank=num_qps_per_rank,
-            # TODO can be false when unneeded
-            allow_mnnvl=True,
+            allow_mnnvl=use_mnnvl_fabric,
         )
-        return cls._buffer
+        # Use CU_MEM_HANDLE_TYPE_FABRIC on hardware that advertises MNNVL fabric
+        # support, so cross-pod GB200/GB300 EP groups use
+        # cuMemImportFromShareableHandle instead of the intra-node-only
+        # cudaIpcOpenMemHandle.
+        if use_mnnvl_fabric and cls.buffer_accepts_use_fabric():
+            buffer_kwargs["use_fabric"] = True
+
+        state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        cls._configure_buffer(state.buffer)
+        return state.buffer
 
     @classmethod
     def clean_buffer(cls):
-        if not cls._buffer.low_latency_mode:
+        state = cls._state()
+        if not state.buffer.low_latency_mode:
             return
-        cls._buffer.clean_low_latency_buffer(
-            cls._num_max_dispatch_tokens_per_rank,
-            cls._hidden_size,
-            cls._num_experts,
+        state.buffer.clean_low_latency_buffer(
+            state.num_max_dispatch_tokens_per_rank,
+            state.hidden_size,
+            state.num_experts,
         )
 
     @classmethod
     def set_dispatch_mode_as_normal(cls):
-        cls._dispatch_mode = DeepEPDispatchMode.NORMAL
+        cls._state().dispatch_mode = DeepEPDispatchMode.NORMAL
 
     @classmethod
     def set_dispatch_mode_as_low_latency(cls):
-        if cls._dispatch_mode == DeepEPDispatchMode.NORMAL:
+        state = cls._state()
+        if state.dispatch_mode == DeepEPDispatchMode.NORMAL:
             cls.clean_buffer()
-        cls._dispatch_mode = DeepEPDispatchMode.LOW_LATENCY
+        state.dispatch_mode = DeepEPDispatchMode.LOW_LATENCY
 
     @classmethod
     def set_dispatch_mode(cls, mode: DeepEPMode):
@@ -266,6 +355,98 @@ class DeepEPBuffer:
             cls.set_dispatch_mode_as_normal()
         else:
             raise Exception("unsupported mode")
+
+
+# Measured on 8x B200 (4096-token prefill, hidden 6144, top-8 of 256 experts): DeepEP's
+# 20-SM default leaves NVLink dispatch + combine SM-bound at ~2.5 ms per MoE layer;
+# 64 SMs keep the same NVL buffer (32 channels * 80 == 10 * 256 slots) and take ~0.85 ms.
+_SM100_INTRANODE_NORMAL_NUM_SMS = 64
+
+# Per TP group: whether every rank shares one B200 (SM10.0) host. Resolved once, at buffer build.
+_SINGLE_HOST_B200_TP_GROUPS: dict = {}
+
+
+def _host_identity() -> Tuple[str, str]:
+    """Identity of this rank's host. The boot id separates hosts that share a name."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot = ""
+    return socket.gethostname(), boot
+
+
+def _group_sm100_intranode_normal_eligible(
+    num_ranks: int, *, enable_normal: bool = True
+) -> bool:
+    """Group-wide guards safe to check before entering dist.all_gather_object."""
+    if _is_npu or is_hip() or not enable_normal or num_ranks != 8:
+        return False
+    # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64
+    # would cut it on a configuration we have not measured.
+    return not is_tbo_enabled()
+
+
+def _local_sm100_intranode_normal_eligible() -> bool:
+    """Per-rank CUDA capability check gathered alongside host identity."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return (props.major, props.minor) == (
+        10,
+        0,
+    ) and props.multi_processor_count >= 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+
+
+def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
+    """Whether every rank of the TP group runs on the same B200 (SM10.0) host.
+
+    Eight ranks do not imply one node and `nnodes` does not settle it: with a Ray
+    custom placement group the bundle-to-rank mapping never consults it, so TP8 can
+    straddle two four-GPU hosts (even heterogeneous B200 + B300) with nnodes at 1.
+    Gather per-rank CUDA eligibility alongside host identity so every rank enters the
+    collective together before short-circuiting per-device mismatches.
+    """
+    key = id(group)
+    cached = _SINGLE_HOST_B200_TP_GROUPS.get(key)
+    if cached is not None:
+        return cached
+    local_entry = (_host_identity(), _local_sm100_intranode_normal_eligible())
+    gathered: List[object] = [None] * group.size()
+    dist.all_gather_object(gathered, local_entry, group=group)
+    # An unreadable boot id is not evidence of anything, and two containers on different
+    # hosts can share a hostname, so eight empty boot ids would compare equal and select
+    # the single-host config across two nodes. Also require every rank to be an eligible
+    # B200 before using 64 SMs and 64 queue pairs per rank.
+    host_ids: List[Tuple[str, str]] = []
+    for entry in gathered:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            _SINGLE_HOST_B200_TP_GROUPS[key] = False
+            return False
+        ident, eligible = entry
+        if (
+            not isinstance(ident, tuple)
+            or len(ident) != 2
+            or not isinstance(ident[0], str)
+            or not isinstance(ident[1], str)
+            or not ident[1]
+            or eligible is not True
+        ):
+            _SINGLE_HOST_B200_TP_GROUPS[key] = False
+            return False
+        host_ids.append(ident)
+    same = len(set(host_ids)) == 1
+    _SINGLE_HOST_B200_TP_GROUPS[key] = same
+    return same
+
+
+def _sm100_intranode_normal_configs(
+    num_ranks: int, single_host_b200: bool, *, enable_normal: bool = True
+) -> Optional[Tuple[Config, Config]]:
+    """(dispatch, combine) normal-mode configs for one 8-GPU B200 (SM10.0) NVLink node."""
+    if not single_host_b200 or not _group_sm100_intranode_normal_eligible(
+        num_ranks, enable_normal=enable_normal
+    ):
+        return None
+    num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
+    return Config(num_sms, 12, 80, 6, 128), Config(num_sms, 6, 80, 6, 128)
 
 
 class DeepEPConfig(BaseDispatcherConfig):
@@ -286,9 +467,50 @@ class DeepEPConfig(BaseDispatcherConfig):
             assert config_dispatch["num_sms"] == config_combine["num_sms"]
             self.num_sms = config_dispatch["num_sms"]
         else:
+            # DeepEP's defaults until resolve_topology() runs. The SM100 tuning needs a
+            # collective to establish that every TP rank shares one B200 host, so it
+            # cannot be decided here: this constructor is lazy and is also reached from
+            # TBO planning, where ranks do not arrive together.
+            self.explicit = False
             self.normal_dispatch_config = None
             self.normal_combine_config = None
             self.num_sms = Buffer.num_sms
+            return
+        self.explicit = True
+
+    def resolve_topology(
+        self, group: dist.ProcessGroup, *, enable_normal: bool = True
+    ) -> None:
+        """Pick the B200 (SM10.0) intranode configs once the group's topology is known.
+
+        Called from buffer construction, which is collective, so the all-gather in
+        _tp_ranks_share_one_b200_host() is safe here. Short-circuits on uniform group,
+        mode, and launch-flag guards before calling the collective, while local CUDA
+        device capability is gathered with host identity so heterogeneous groups agree.
+        Stays a no-op when --deepep-config was given or once resolved for normal mode.
+        """
+        if self.explicit or getattr(self, "_resolved", False) or not enable_normal:
+            return
+        self._resolved = True
+        if not _group_sm100_intranode_normal_eligible(
+            group.size(), enable_normal=enable_normal
+        ):
+            return
+        tuned = _sm100_intranode_normal_configs(
+            group.size(),
+            _tp_ranks_share_one_b200_host(group),
+            enable_normal=enable_normal,
+        )
+        if tuned is None:
+            return
+        self.normal_dispatch_config, self.normal_combine_config = tuned
+        self.num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
+        if dist.get_rank() == 0:
+            logger.info(
+                "Single-host SM100 TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                group.size(),
+                _SM100_INTRANODE_NORMAL_NUM_SMS,
+            )
 
     @classmethod
     def get_instance(cls):
@@ -298,6 +520,54 @@ class DeepEPConfig(BaseDispatcherConfig):
 
 
 class _DeepEPDispatcherImplBase:
+    # Buffer facade that ``_get_buffer`` talks to; a platform that needs a
+    # differently built buffer points this at a ``DeepEPBuffer`` subclass.
+    _buffer_cls = DeepEPBuffer
+
+    # DispatcherOutputDtype -> transport flags. A platform that dispatches more
+    # dtypes than upstream extends this mapping in its own impl subclass.
+    dispatch_dtype_flags = {
+        DispatcherOutputDtype.BF16: {
+            "use_fp8": False,
+            "use_mxfp4": False,
+            "use_mxfp8": False,
+            "use_nvfp4": False,
+        },
+        DispatcherOutputDtype.FP8: {
+            "use_fp8": True,
+            "use_mxfp4": False,
+            "use_mxfp8": False,
+            "use_nvfp4": False,
+        },
+        # Needed for Ascend A2/A3 NPU case,
+        # despite the use_fp8 flag,
+        # quantization will be performed in int8
+        DispatcherOutputDtype.INT8: {
+            "use_fp8": True,
+            "use_mxfp4": False,
+            "use_mxfp8": False,
+            "use_nvfp4": False,
+        },
+        DispatcherOutputDtype.NVFP4: {
+            "use_fp8": False,
+            "use_mxfp4": False,
+            "use_mxfp8": False,
+            "use_nvfp4": True,
+        },
+        DispatcherOutputDtype.MXFP4: {
+            "use_fp8": False,
+            "use_mxfp4": True,
+            "use_mxfp8": False,
+            "use_nvfp4": False,
+        },
+        DispatcherOutputDtype.MXFP8: {
+            "use_fp8": False,
+            "use_mxfp4": False,
+            "use_mxfp8": True,
+            "use_nvfp4": False,
+        },
+    }
+
     def __init__(
         self,
         group: torch.distributed.ProcessGroup,
@@ -308,13 +578,20 @@ class _DeepEPDispatcherImplBase:
         hidden_size: int,
         params_dtype: torch.dtype,
         deepep_mode: DeepEPMode,
+        runner_backend=None,
     ):
         if not use_deepep:
             raise ImportError(
-                "DeepEP is not installed. Please install DeepEP package from "
+                "DeepEP is not available. Please install DeepEP package from "
                 "https://github.com/deepseek-ai/deepep."
-            )
+                + (
+                    f" Original import error: {_deepep_import_error}"
+                    if _deepep_import_error is not None
+                    else ""
+                )
+            ) from _deepep_import_error
 
+        self.runner_backend = runner_backend
         self.group = group
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -340,6 +617,8 @@ class _DeepEPDispatcherImplBase:
         self.overlap_args: Optional[CombineOverlapArgs] = None
         self.meta_overlap_args: Optional[dict] = None
 
+        self.set_deepep_dispatcher_dtype()
+
     def dispatch_a(
         self,
         hidden_states: torch.Tensor,
@@ -364,8 +643,76 @@ class _DeepEPDispatcherImplBase:
     def _get_buffer(self):
         raise NotImplementedError
 
+    def prebuild_buffer(self) -> None:
+        # Leaves the dispatch mode unset; the first dispatch selects it.
+        DeepEPBuffer.get_deepep_buffer(
+            group=self.group,
+            hidden_size=self.hidden_size,
+            param_bytes=self.params_bytes,
+            deepep_mode=self.deepep_mode,
+            num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
+            num_experts=self.num_experts,
+        )
+
     def set_quant_config(self, quant_config: dict) -> None:
         self.quant_config = quant_config
+        self.set_deepep_dispatcher_dtype()
+
+    def set_deepep_dispatcher_dtype(self) -> None:
+        # DispatcherOutputDtype is inferred solely from the quant_config dict (and
+        # server args / env vars handled inside get_deepep_output_dtype).
+        self.deepep_output_dtype = get_deepep_output_dtype(self)
+
+        # Validate and apply hardware-specific adjustments
+        self._validate_and_adjust_dtype()
+
+        # Apply configuration
+        config = self.dispatch_dtype_flags[self.deepep_output_dtype]
+        self.use_fp8 = config["use_fp8"]
+        self.use_mxfp4 = config["use_mxfp4"]
+        # A platform table may omit the flags it never sets.
+        self.use_mxfp8 = config.get("use_mxfp8", False)
+        self.use_int8 = config.get("use_int8", False)
+        self.use_nvfp4 = config["use_nvfp4"]
+
+        # Handle environment variables
+        if _is_npu:
+            self._update_int8_quant_env()
+
+        logger.info_once(
+            f"set_deepep_dispatcher_dtype {self.deepep_output_dtype=} "
+            f"{self.use_fp8=} {self.use_int8=} "
+            f"{self.use_nvfp4=} {self.use_mxfp4=}"
+        )
+
+    def _validate_and_adjust_dtype(self) -> None:
+        """Validate dtype against hardware and adjust if necessary."""
+        if _is_npu and self.deepep_output_dtype == DispatcherOutputDtype.FP8:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if not is_npu_arch35():
+                logger.warning_once(
+                    "Ascend A2/A3 NPU does not support fp8 "
+                    "deepep_dispatcher_output_dtype; DeepEP will use int8."
+                )
+
+        if _is_npu:
+            if self.deepep_output_dtype == DispatcherOutputDtype.NVFP4:
+                raise RuntimeError(
+                    "Ascend A2/A3 NPU does not support nvfp4 deepep_dispatcher_output_dtype."
+                )
+        else:
+            if self.deepep_output_dtype == DispatcherOutputDtype.INT8:
+                logger.warning_once(
+                    "GPU does not support int8 "
+                    "deepep_dispatcher_output_dtype, switching to fp8..."
+                )
+                self.deepep_output_dtype = DispatcherOutputDtype.FP8
+            # NVFP4 is supported on GPU, no adjustment needed
+
+    def _update_int8_quant_env(self) -> None:
+        """TODO adapt different quantization schemes for base model and draft model on NPU"""
+        pass
 
     def set_overlap_args(
         self, combine_overlap_args: CombineOverlapArgs, meta_overlap_args: dict
@@ -379,6 +726,8 @@ class _DeepEPDispatcherImplBase:
 
 
 class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
+    dispatch_mode = DeepEPMode.NORMAL
+
     def __init__(self, async_finish: bool, **kwargs):
         super().__init__(**kwargs)
 
@@ -393,11 +742,14 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
     ):
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
-        if (
-            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and not get_moe_runner_backend().is_cutlass()
-            and not envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
-        ):
+        hidden_states = self._quantize_dispatch_input(hidden_states)
+        previous_event = Buffer.capture() if self.async_finish else None
+        return hidden_states, topk_ids, topk_weights, previous_event
+
+    def _quantize_dispatch_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Quantize to the wire format the dispatch carries; a platform that
+        dispatches extra formats (int8/mxfp4/channel-wise fp8) overrides this."""
+        if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and self.use_fp8:
             # TODO hard code 128 block quant,use fp8 communication
             hidden_states = sglang_per_token_group_quant_fp8(
                 hidden_states,
@@ -406,8 +758,41 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
-        previous_event = Buffer.capture() if self.async_finish else None
-        return hidden_states, topk_ids, topk_weights, previous_event
+        return hidden_states
+
+    def _get_quantization_kwargs(self, buffer: Buffer) -> dict:
+        if not _is_npu:
+            return {}
+
+        dispatch_params = inspect.signature(buffer.dispatch).parameters
+        flag_kwargs = {
+            "use_fp8": self.use_fp8,
+            "use_mxfp4": self.use_mxfp4,
+            "use_mxfp8": self.use_mxfp8,
+        }
+        if all(name in dispatch_params for name in flag_kwargs):
+            return flag_kwargs
+
+        if "quant_mode" in dispatch_params:
+            if self.use_mxfp4:
+                quant_mode = "mx_fp4_e2m1"
+            elif self.use_mxfp8:
+                quant_mode = "mx_fp8_e4m3"
+            elif self.use_fp8:
+                quant_mode = "int8"
+            else:
+                quant_mode = "bf16"
+            return {"quant_mode": quant_mode}
+
+        if not self.use_mxfp4 and not self.use_mxfp8:
+            # A3's legacy pybind Buffer does not expose its dispatch signature.
+            # It selects BF16/INT8 dispatch through the DeepEP runtime instead.
+            return {}
+
+        raise RuntimeError(
+            "Installed DeepEP normal dispatch does not support either "
+            "use_fp8/use_mxfp4/use_mxfp8 or quant_mode."
+        )
 
     def dispatch_b(self, hidden_states, topk_ids, topk_weights, previous_event):
         (
@@ -431,6 +816,10 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             topk_weights,
             num_recv_tokens_per_expert,
         )
+
+    def _expert_alignment(self) -> int:
+        """Alignment the dispatch pads the received token count to."""
+        return 128 if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM else 1
 
     def _dispatch_core(
         self,
@@ -458,6 +847,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         # `handle` as a member variable works.
 
         _deepep_precompile_tp_barrier()
+        npu_quantization_opts = self._get_quantization_kwargs(buffer)
         (
             recv_x,
             recv_topk_ids,
@@ -476,8 +866,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             previous_event=previous_event,
             async_finish=self.async_finish,
             allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
-            expert_alignment=128 if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM else 1,
+            expert_alignment=self._expert_alignment(),
             config=DeepEPConfig.get_instance().normal_dispatch_config,
+            **npu_quantization_opts,
         )
         get_global_expert_distribution_recorder().on_deepep_dispatch_normal(
             num_recv_tokens_per_expert,
@@ -530,9 +921,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return combined_x, event
 
     def _get_buffer(self):
-        DeepEPBuffer.set_dispatch_mode_as_normal()
+        self._buffer_cls.set_dispatch_mode_as_normal()
 
-        return DeepEPBuffer.get_deepep_buffer(
+        return self._buffer_cls.get_deepep_buffer(
             self.group,
             self.hidden_size,
             self.params_bytes,
@@ -543,6 +934,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
 
 class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
+    dispatch_mode = DeepEPMode.LOW_LATENCY
+
     def __init__(self, return_recv_hook: bool, **kwargs):
         super().__init__(**kwargs)
 
@@ -561,7 +954,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
-        topk_ids = topk_ids.to(torch.int64)
+        if not (_is_npu and not _use_zbal):
+            # GPU DeepEP requires int64 expert ids. The NPU LL dispatch /
+            # combine kernels validate DT_INT32 natively, and their strategy
+            # layer already calls .int() — npu_moe_gating_top_k emits int32
+            # ids, so keep them as-is and skip the int32→int64→int32
+            # round-trip casts (3 aclnnInplaceCopy_Cast kernels per layer).
+            topk_ids = topk_ids.to(torch.int64)
         expected_m = (
             hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
             + self.num_experts
@@ -569,6 +968,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
             topk_ids,
+            topk_weights,
         )
         return (
             hidden_states,
@@ -615,23 +1015,12 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
     ):
-        use_nvfp4 = use_fp8 = False
         input_global_scale = self.quant_config.get("input_global_scale", None)
-        if input_global_scale is not None:
-            use_nvfp4 = True
-        elif not get_moe_runner_backend().is_flashinfer_cutedsl() and (
-            not _is_npu or not envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
-        ):
-            # flashinfer_cutedsl expects BF16 dispatch when NVFP4 dispatch is
-            # off; its kernel quantizes to NVFP4 internally.
-            # SGLANG_DEEPEP_BF16_DISPATCH forces BF16 dispatch for NPU
-            # where INT8 input + BF16 weight GMM is not supported.
-            use_fp8 = True
 
-        # round_scale / use_ue8m0 are FP8-DeepGEMM specific; they cause DeepEP
-        # to return int32-packed UE8M0 scales that don't feed the flashinfer
-        # cutedsl kernel.
+        # round_scale / use_ue8m0 are FP8-DeepGEMM specific. Dropping use_ue8m0
+        # makes DeepEP return fp32 column-major scales the e8m0 cast cannot view.
         fp8_deepgemm_scale_opts = (
             dict(
                 round_scale=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
@@ -639,20 +1028,27 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 use_ue8m0=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
                 and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
             )
-            if use_fp8
+            if self.use_fp8
             else dict()
         )
 
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
+        npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
         packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
             buffer.low_latency_dispatch(
                 hidden_states,
                 topk_ids,
                 self.num_max_dispatch_tokens_per_rank,
                 self.num_experts,
-                use_fp8=use_fp8,
-                **(dict(use_nvfp4=True) if use_nvfp4 else dict()),
+                use_fp8=self.use_fp8,
+                **npu_mxfp_quantization_opts,
+                **(
+                    dict(topk_weights=topk_weights)
+                    if _is_npu and not _use_zbal
+                    else dict()
+                ),
+                **(dict(use_nvfp4=True) if self.use_nvfp4 else dict()),
                 **(
                     dict(x_global_scale=input_global_scale)
                     if input_global_scale is not None
@@ -661,9 +1057,37 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 async_finish=not self.return_recv_hook,
                 return_recv_hook=self.return_recv_hook,
                 **fp8_deepgemm_scale_opts,
+                **self._dispatch_quant_kwargs(hidden_states),
             )
         )
         return packed_recv_hidden, self.packed_recv_count, event, hook
+
+    def _dispatch_quant_kwargs(self, hidden_states: torch.Tensor) -> dict:
+        """Extra ``low_latency_dispatch`` kwargs; a platform that dispatches
+        extra wire formats (int8/uint8/mxfp4) overrides this."""
+        return {}
+
+    def _get_npu_mxfp_quantization_kwargs(self, buffer: Buffer) -> dict:
+        if not _is_npu:
+            return {}
+
+        parameters = inspect.signature(buffer.low_latency_dispatch).parameters
+        if any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            return {
+                "use_mxfp4": self.use_mxfp4,
+                "use_mxfp8": self.use_mxfp8,
+            }
+        return {
+            name: value
+            for name, value in {
+                "use_mxfp4": self.use_mxfp4,
+                "use_mxfp8": self.use_mxfp8,
+            }.items()
+            if name in parameters
+        }
 
     def combine_a(
         self,
@@ -739,8 +1163,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         return combined_hidden_states, event, hook
 
     def _get_buffer(self):
-        DeepEPBuffer.set_dispatch_mode_as_low_latency()
-        return DeepEPBuffer.get_deepep_buffer(
+        self._buffer_cls.set_dispatch_mode_as_low_latency()
+        return self._buffer_cls.get_deepep_buffer(
             self.group,
             self.hidden_size,
             self.params_bytes,
@@ -771,12 +1195,14 @@ class DeepEPDispatcher(BaseDispatcher):
         deepep_mode: DeepEPMode = DeepEPMode.AUTO,
         async_finish: bool = False,
         return_recv_hook: bool = False,
+        runner_backend=None,
     ):
         super().__init__()
 
         self.deepep_mode = deepep_mode
 
         common_kwargs = dict(
+            runner_backend=runner_backend,
             group=group,
             router_topk=router_topk,
             permute_fusion=permute_fusion,
@@ -787,19 +1213,46 @@ class DeepEPDispatcher(BaseDispatcher):
             deepep_mode=deepep_mode,
         )
 
+        if is_sail():
+            # SAIL's dispatch dtypes and buffer knobs live in subclasses so that
+            # the shared dispatcher stays free of them.
+            from sglang.srt.hardware_backend.sail.moe.deepep import (
+                SailDeepEPDispatcherImplLowLatency,
+                SailDeepEPDispatcherImplNormal,
+            )
+
+            low_latency_impl_cls = SailDeepEPDispatcherImplLowLatency
+            normal_impl_cls = SailDeepEPDispatcherImplNormal
+        else:
+            low_latency_impl_cls = _DeepEPDispatcherImplLowLatency
+            normal_impl_cls = _DeepEPDispatcherImplNormal
+
         if self.deepep_mode.enable_low_latency():
-            self._low_latency_dispatcher = _DeepEPDispatcherImplLowLatency(
+            self._low_latency_dispatcher = low_latency_impl_cls(
                 return_recv_hook=return_recv_hook,
                 **common_kwargs,
             )
         if self.deepep_mode.enable_normal():
-            self._normal_dispatcher = _DeepEPDispatcherImplNormal(
+            self._normal_dispatcher = normal_impl_cls(
                 async_finish=async_finish,
                 **common_kwargs,
             )
 
         self._stage = _Stage.INITIAL
         self._deepep_dispatch_hooks = DeepEPPDispatchHooks()
+
+        # DeepEP/Mooncake/Nixl mark invalid topk slots with -1; the AITER
+        # pre_permute reroutes them to a sink slot at index num_local_experts,
+        # which is masked off here.
+        self.expert_mask_gpu = None
+        if _use_aiter and num_local_experts is not None:
+            expert_mask = torch.zeros(
+                num_local_experts + 1,
+                device=torch.cuda.current_device(),
+                dtype=torch.int,
+            )
+            expert_mask[:-1] = 1
+            self.expert_mask_gpu = expert_mask
 
     def dispatch(
         self,
@@ -856,6 +1309,17 @@ class DeepEPDispatcher(BaseDispatcher):
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
         return self._get_impl().combine_b(*inner_state)
+
+    @property
+    def prebuild_pending(self) -> bool:
+        return DeepEPBuffer._state().buffer is None
+
+    def prebuild(self) -> None:
+        # Both impls size the process-wide buffer from the same deepep_mode.
+        if self.deepep_mode.enable_low_latency():
+            self._low_latency_dispatcher.prebuild_buffer()
+        else:
+            self._normal_dispatcher.prebuild_buffer()
 
     def _get_impl(self) -> _DeepEPDispatcherImplBase:
         is_extend_in_batch = get_is_extend_in_batch()

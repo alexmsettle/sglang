@@ -1,3 +1,5 @@
+import logging
+
 import torch
 from transformers import (
     AutoConfig,
@@ -11,7 +13,8 @@ from sglang.srt.configs.qwen3_omni import Qwen3OmniMoeAudioEncoderConfig
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
 )
-from sglang.utils import logger
+
+logger = logging.getLogger(__name__)
 
 
 class Qwen3ASRProcessor(ProcessorMixin):
@@ -148,7 +151,6 @@ class Qwen3ASRConfig(PretrainedConfig):
     }
 
     def __init__(self, thinker_config=None, **kwargs):
-        super().__init__(**kwargs)
         if thinker_config is None:
             thinker_config = {}
             logger.info(
@@ -159,10 +161,11 @@ class Qwen3ASRConfig(PretrainedConfig):
             self.thinker_config = Qwen3ASRThinkerConfig(**thinker_config)
         else:
             self.thinker_config = thinker_config
+        super().__init__(**kwargs)
 
     def get_text_config(self, decoder=False) -> PretrainedConfig:
         return self.thinker_config.text_config
 
 
-AutoConfig.register("qwen3_asr", Qwen3ASRConfig)
-AutoConfig.register("qwen3_asr_thinker", Qwen3ASRThinkerConfig)
+AutoConfig.register("qwen3_asr", Qwen3ASRConfig, exist_ok=True)
+AutoConfig.register("qwen3_asr_thinker", Qwen3ASRThinkerConfig, exist_ok=True)
