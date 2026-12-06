@@ -36,6 +36,12 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
     replay_until_settled,
     save_recurrent_state,
 )
+from sglang.srt.model_executor.runner_utils.cuda_graph_annotations import (
+    dump_cuda_graph_annotations,
+    graph_capture_kwargs,
+    register_eager_annotation_hooks,
+    remove_hooks,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
     get_or_create_global_graph_memory_pool,
@@ -135,9 +141,15 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._pool = get_or_create_global_graph_memory_pool(self._device_module)
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
+        # Eager model: name each kernel by the module that launched it.
+        hooks = register_eager_annotation_hooks(
+            self._cuda_graph_runner.model_runner.model
+        )
         try:
             yield
         finally:
+            remove_hooks(hooks)
+            dump_cuda_graph_annotations()
             self._capture_stream = None
 
     def capture_one(
@@ -203,10 +215,14 @@ class FullCudaGraphBackend(BaseGraphBackend):
         graph = torch.cuda.CUDAGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
+        # Annotations ride on torch.cuda.graph; the memory saver's wrapper
+        # forwards its kwargs to a third-party library, so skip them there.
+        annotation_kwargs = graph_capture_kwargs(self._device_module)
         if (
             self._memory_saver_adapter is not None
             and self._memory_saver_adapter.enabled
         ):
+            annotation_kwargs = {}
             graph_ctx = partial(
                 self._memory_saver_adapter.cuda_graph,
                 tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
@@ -218,7 +234,12 @@ class FullCudaGraphBackend(BaseGraphBackend):
 
         with (
             graph_pool_capture_scope(),
-            graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
+            graph_ctx(
+                cuda_graph=graph,
+                pool=self._pool,
+                stream=self._capture_stream,
+                **annotation_kwargs,
+            ),
         ):
             self._precarve.mint()
             out = forward_fn()
