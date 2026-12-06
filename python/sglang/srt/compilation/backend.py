@@ -25,6 +25,9 @@ from sglang.srt.compilation.npu_piecewise_backend import NPUPiecewiseBackend
 from sglang.srt.compilation.pass_manager import PostGradPassManager
 from sglang.srt.compilation.xpu_piecewise_backend import XPUPiecewiseBackend
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_utils.cuda_graph_annotations import (
+    inductor_annotation_config,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import require_out_of_tree_impl
 from sglang.srt.utils.device import is_npu, is_xpu
@@ -398,6 +401,7 @@ class SGLangBackend:
         self.compiler_manager = CompilerManager(config)
         self.inductor_config = {
             "enable_auto_functionalized_v2": False,
+            **inductor_annotation_config(),
         }
         self.compile_config = config
 

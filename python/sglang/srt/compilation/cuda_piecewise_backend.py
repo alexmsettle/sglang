@@ -20,6 +20,9 @@ from sglang.srt.compilation.compile_phase import (
 from sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor import (
     weak_ref_tensors,
 )
+from sglang.srt.model_executor.runner_utils.cuda_graph_annotations import (
+    graph_capture_kwargs,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
@@ -193,7 +196,12 @@ class CUDAPiecewiseBackend:
                 # mind-exploding: carefully manage the reference and memory.
                 with (
                     graph_pool_capture_scope(),
-                    torch.cuda.graph(cudagraph, pool=self.graph_pool, stream=stream),
+                    torch.cuda.graph(
+                        cudagraph,
+                        pool=self.graph_pool,
+                        stream=stream,
+                        **graph_capture_kwargs(),
+                    ),
                 ):
                     # `output` is managed by pytorch's cudagraph pool
                     output = entry.runnable(*args)

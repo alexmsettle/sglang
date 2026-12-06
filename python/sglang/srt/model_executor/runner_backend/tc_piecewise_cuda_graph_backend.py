@@ -46,6 +46,9 @@ from sglang.srt.model_executor.runner_backend.base_graph_backend import (
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     enable_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.cuda_graph_annotations import (
+    dump_cuda_graph_annotations,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
 )
@@ -226,6 +229,7 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
                 with set_pcg_capture_stream(stream):
                     yield
         finally:
+            dump_cuda_graph_annotations()
             self._capture_stream = None
 
     def capture_one(

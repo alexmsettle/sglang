@@ -2143,6 +2143,9 @@ class Envs:
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
+    # Write a JSON map of CUDA graph kernel node -> nn.Module FQN to this path
+    # (needs a PyTorch with CUDA graph kernel annotations). Empty disables it.
+    SGLANG_CUDA_GRAPH_ANNOTATIONS_PATH = EnvStr("")
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(
