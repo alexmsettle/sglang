@@ -64,6 +64,11 @@ def register_eager_annotation_hooks(model: torch.nn.Module) -> List[Any]:
     and a parent's own ops (residual adds, etc.) get the parent's. The root module is
     skipped: its name would be empty.
 
+    A module reachable under several names (e.g. the rotary embedding SGLang shares
+    across all attention layers) gets one name per call: the path whose parent is the
+    scope active when it is called, so shared modules are attributed to the layer that
+    actually ran them rather than to the first path ``named_modules`` reports.
+
     Only register these hooks for the duration of a capture; they do nothing useful
     (and cost Python time) outside one. Returns the hook handles; pass them to
     ``remove_hooks`` after capture.
@@ -79,21 +84,41 @@ def register_eager_annotation_hooks(model: torch.nn.Module) -> List[Any]:
         # Inference only: no autograd nodes to attribute.
         kwargs["backward"] = False
 
+    paths: Dict[int, List[str]] = {}
+    modules: Dict[int, torch.nn.Module] = {}
+    for name, module in model.named_modules(remove_duplicate=False):
+        if name:
+            paths.setdefault(id(module), []).append(name)
+            modules[id(module)] = module
+
+    active: List[str] = []  # FQNs of the scopes currently open, outermost first
+
+    def fqn_for(module_id: int) -> str:
+        candidates = paths[module_id]
+        if len(candidates) > 1 and active:
+            parent = active[-1]
+            for candidate in candidates:
+                if candidate.rpartition(".")[0] == parent:
+                    return candidate
+        return candidates[0]
+
     handles: List[Any] = []
-    for name, module in model.named_modules():
-        if not name:
-            continue
-        annotation = {"module_name": f"L.{name}"}
+    for module_id, module in modules.items():
         scopes: List[Any] = []
 
-        def pre_hook(_module, _args, annotation=annotation, scopes=scopes):
-            scope = graph_annotations.mark_kernels(annotation, **kwargs)
+        def pre_hook(_module, _args, module_id=module_id, scopes=scopes):
+            fqn = fqn_for(module_id)
+            scope = graph_annotations.mark_kernels(
+                {"module_name": f"L.{fqn}"}, **kwargs
+            )
             scope.__enter__()
             scopes.append(scope)
+            active.append(fqn)
 
         def post_hook(_module, _args, _output, scopes=scopes):
             if scopes:
                 scopes.pop().__exit__(None, None, None)
+                active.pop()
 
         handles.append(module.register_forward_pre_hook(pre_hook))
         handles.append(module.register_forward_hook(post_hook))
