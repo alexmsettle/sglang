@@ -57,13 +57,47 @@ def inductor_annotation_config() -> Dict[str, Any]:
 def register_eager_annotation_hooks(model: torch.nn.Module) -> List[Any]:
     """Name kernels launched by an eager (non-compiled) model.
 
-    Returns the hook handles; pass them to ``remove_hooks`` after capture.
+    PyTorch bakes module FQNs into kernels only for Inductor-compiled code. For an
+    eager forward captured into a CUDA graph, wrap every submodule's forward in a
+    ``mark_kernels({"module_name": "L.<fqn>"})`` scope. Scopes nest and merge key by
+    key with the inner scope winning, so each kernel gets its innermost module's FQN
+    and a parent's own ops (residual adds, etc.) get the parent's. The root module is
+    skipped: its name would be empty.
+
+    Only register these hooks for the duration of a capture; they do nothing useful
+    (and cost Python time) outside one. Returns the hook handles; pass them to
+    ``remove_hooks`` after capture.
     """
     if not cuda_graph_annotations_enabled():
         return []
+    import inspect
+
     from torch.cuda import graph_annotations
 
-    return graph_annotations.register_fqn_annotation_hooks(model)
+    kwargs = {}
+    if "backward" in inspect.signature(graph_annotations.mark_kernels).parameters:
+        # Inference only: no autograd nodes to attribute.
+        kwargs["backward"] = False
+
+    handles: List[Any] = []
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        annotation = {"module_name": f"L.{name}"}
+        scopes: List[Any] = []
+
+        def pre_hook(_module, _args, annotation=annotation, scopes=scopes):
+            scope = graph_annotations.mark_kernels(annotation, **kwargs)
+            scope.__enter__()
+            scopes.append(scope)
+
+        def post_hook(_module, _args, _output, scopes=scopes):
+            if scopes:
+                scopes.pop().__exit__(None, None, None)
+
+        handles.append(module.register_forward_pre_hook(pre_hook))
+        handles.append(module.register_forward_hook(post_hook))
+    return handles
 
 
 def remove_hooks(handles: List[Any]) -> None:
