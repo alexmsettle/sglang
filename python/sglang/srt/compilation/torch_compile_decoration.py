@@ -22,6 +22,9 @@ import torch
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_utils.cuda_graph_annotations import (
+    inductor_annotation_config,
+)
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
@@ -73,6 +76,9 @@ def set_torch_compile_config() -> None:
     torch._inductor.config.coordinate_descent_tuning = True
     torch._inductor.config.triton.unique_kernel_names = True
     torch._inductor.config.fx_graph_cache = True
+    # Name compiled kernels with their module FQN when annotations are enabled.
+    if inductor_annotation_config():
+        torch._inductor.config.triton.cudagraph_kernel_annotations = True
 
     torch._dynamo.config.accumulated_cache_size_limit = 1024
     if hasattr(torch._dynamo.config, "cache_size_limit"):
