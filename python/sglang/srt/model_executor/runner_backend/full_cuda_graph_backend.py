@@ -48,7 +48,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -141,11 +141,16 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._pool = get_or_create_global_graph_memory_pool(self._device_module)
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
-        # Name each kernel by the module that launched it. Kept on under
-        # --enable-torch-compile too: Inductor names only the code it compiles (and
-        # loses the layer path across graph breaks), so the scopes name the rest.
-        hooks = register_eager_annotation_hooks(
-            self._cuda_graph_runner.model_runner.model
+        # Eager model: name each kernel by the module that launched it. Under
+        # --enable-torch-compile Inductor bakes the FQNs into the compiled kernels
+        # instead (set_torch_compile_config), and scope hooks inside the traced
+        # forward would only add graph breaks.
+        hooks = (
+            []
+            if get_flags().capture.enable_torch_compile
+            else register_eager_annotation_hooks(
+                self._cuda_graph_runner.model_runner.model
+            )
         )
         try:
             yield
